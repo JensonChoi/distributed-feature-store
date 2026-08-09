@@ -13,6 +13,7 @@ from feature_store.config import get_settings
 from feature_store.db import SessionLocal, init_db
 from feature_store.jobs import JobExecutor
 from feature_store.observability import configure_logging, update_operational_gauges
+from feature_store.schedules import Scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,12 @@ def run() -> None:
     last_cleanup = 0.0
     while True:
         with SessionLocal() as session:
+            try:
+                generated = Scheduler(session, settings=settings).poll()
+                if generated:
+                    logger.info("scheduled jobs enqueued", extra={"count": generated})
+            except Exception:
+                logger.exception("schedule evaluation failed")
             update_operational_gauges(session)
             executor = JobExecutor(session, worker_id=worker_id, settings=settings)
             current = time.monotonic()

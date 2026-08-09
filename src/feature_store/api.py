@@ -37,12 +37,16 @@ from feature_store.models import (
     RegistryObjectKind,
     RegistryPlan,
     RegistryTarget,
+    ScheduleCreate,
+    SchedulePatch,
+    ScheduleResponse,
 )
 from feature_store.observability import METRICS, configure_logging
 from feature_store.offline import OfflineStore
 from feature_store.online import OnlineStore
 from feature_store.pit import HistoricalRetriever
 from feature_store.registry import Registry, RegistryConflictError, RegistryNotFoundError
+from feature_store.schedules import ScheduleService, serialize_schedule
 
 
 def get_session() -> Any:
@@ -296,6 +300,61 @@ def retry_job(job_id: str, session: Session = Depends(get_session)) -> dict[str,
         raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/v1/schedules", status_code=201, response_model=ScheduleResponse)
+def create_schedule(
+    request: ScheduleCreate, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    return serialize_schedule(ScheduleService(session).create(request))
+
+
+@app.get("/v1/schedules", response_model=list[ScheduleResponse])
+def list_schedules(
+    include_deleted: bool = False, session: Session = Depends(get_session)
+) -> list[dict[str, Any]]:
+    return [
+        serialize_schedule(schedule)
+        for schedule in ScheduleService(session).list(include_deleted=include_deleted)
+    ]
+
+
+def _schedule_or_404(session: Session, schedule_id: str) -> Any:
+    try:
+        return ScheduleService(session).get(schedule_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+
+
+@app.get("/v1/schedules/{schedule_id}", response_model=ScheduleResponse)
+def get_schedule(schedule_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    return serialize_schedule(_schedule_or_404(session, schedule_id))
+
+
+@app.patch("/v1/schedules/{schedule_id}", response_model=ScheduleResponse)
+def patch_schedule(
+    schedule_id: str, patch: SchedulePatch, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    _schedule_or_404(session, schedule_id)
+    return serialize_schedule(ScheduleService(session).patch(schedule_id, patch))
+
+
+@app.post("/v1/schedules/{schedule_id}:pause", response_model=ScheduleResponse)
+def pause_schedule(schedule_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    _schedule_or_404(session, schedule_id)
+    return serialize_schedule(ScheduleService(session).pause(schedule_id))
+
+
+@app.post("/v1/schedules/{schedule_id}:resume", response_model=ScheduleResponse)
+def resume_schedule(schedule_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    _schedule_or_404(session, schedule_id)
+    return serialize_schedule(ScheduleService(session).resume(schedule_id))
+
+
+@app.delete("/v1/schedules/{schedule_id}", response_model=ScheduleResponse)
+def delete_schedule(schedule_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+    _schedule_or_404(session, schedule_id)
+    return serialize_schedule(ScheduleService(session).delete(schedule_id))
 
 
 def run() -> None:

@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 
 from feature_store.models import (
+    BackfillScheduleDefinition,
     DataQualitySummary,
     RegistryManifest,
     RegistryMetadataPatch,
@@ -48,6 +49,44 @@ def test_sdk_uses_versioned_online_contract() -> None:
         "feature_service": None,
     }
     assert result.rows[0]["account_stats__amount"] == 10.0
+
+
+def test_sdk_creates_typed_schedule() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            201,
+            json={
+                "id": "schedule-1",
+                "name": "account_backfill",
+                "cron": "0 * * * *",
+                "timezone": "UTC",
+                "definition": captured["body"]["definition"],  # type: ignore[index]
+                "state": "active",
+                "next_run_at": "2025-01-01T01:00:00Z",
+                "last_scheduled_at": None,
+                "last_job_id": None,
+                "created_at": "2025-01-01T00:00:00Z",
+                "updated_at": "2025-01-01T00:00:00Z",
+                "deleted_at": None,
+            },
+        )
+
+    with FeatureStoreClient(
+        "http://feature-store", transport=httpx.MockTransport(handler)
+    ) as client:
+        result = client.create_schedule(
+            "account_backfill",
+            "0 * * * *",
+            BackfillScheduleDefinition(
+                feature_view="account_stats@1.0.0", window_seconds=3600
+            ),
+        )
+    assert captured["path"] == "/v1/schedules"
+    assert result.definition.kind == "backfill"
 
 
 def test_sdk_parses_async_historical_job() -> None:
