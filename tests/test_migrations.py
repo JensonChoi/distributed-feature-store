@@ -236,3 +236,64 @@ def test_scheduled_jobs_migration_preserves_jobs_and_downgrades_sqlite(
     assert "scheduled_for" not in columns
     engine.dispose()
     get_settings.cache_clear()
+
+
+def test_better_job_operations_migration_backfills_metadata_and_downgrades_sqlite(
+    tmp_path: Path, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    database_path = tmp_path / "better-job-operations.db"
+    database_url = f"sqlite:///{database_path}"
+    monkeypatch.setenv("FS_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = Config("alembic.ini")
+    command.upgrade(config, "0007")
+    engine = make_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO jobs (id, kind, status, payload, checkpoints, created_at, "
+                "attempt_count, max_attempts) VALUES "
+                "('existing', 'backfill', 'succeeded', "
+                '\'{"feature_view":"account_stats@1.0.0",'
+                '"start":"2025-01-01T12:00:00+00:00",'
+                '"end":"2025-01-02T13:00:00+00:00"}\', '
+                '\'["2025-01-01T12:00:00+00:00","2025-01-02T00:00:00+00:00"]\', '
+                "'2025-01-01 00:00:00', 1, 3)"
+            )
+        )
+
+    command.upgrade(config, "0008")
+    inspector = inspect(engine)
+    assert {"job_feature_views", "job_attempts", "job_partition_runs"} <= set(
+        inspector.get_table_names()
+    )
+    columns = {column["name"] for column in inspector.get_columns("jobs")}
+    assert {
+        "progress_phase",
+        "completed_units",
+        "total_units",
+        "execution_number",
+        "cancellation_reason",
+        "cancelled_at",
+    } <= columns
+    assert "ix_jobs_created_at_id" in {index["name"] for index in inspector.get_indexes("jobs")}
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT progress_phase, completed_units, total_units, execution_number "
+                "FROM jobs WHERE id='existing'"
+            )
+        ).one()
+        feature_view = connection.execute(
+            text("SELECT feature_view FROM job_feature_views WHERE job_id='existing'")
+        ).scalar()
+    assert row == ("completed", 2, 2, 1)
+    assert feature_view == "account_stats@1.0.0"
+
+    command.downgrade(config, "0007")
+    assert "job_feature_views" not in inspect(engine).get_table_names()
+    assert "progress_phase" not in {
+        column["name"] for column in inspect(engine).get_columns("jobs")
+    }
+    engine.dispose()
+    get_settings.cache_clear()

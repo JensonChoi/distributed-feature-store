@@ -282,9 +282,22 @@ class Scheduler:
                 max_attempts=self.settings.job_max_attempts,
                 schedule_id=schedule.id,
                 scheduled_for=scheduled_for,
+                total_units=JobService._total_units(
+                    JobKind.BACKFILL,
+                    {
+                        "start": (
+                            scheduled_for - timedelta(seconds=definition.window_seconds)
+                        ).isoformat(),
+                        "end": scheduled_for.isoformat(),
+                    },
+                ),
+                progress_updated_at=now,
             )
             self.session.add(job)
             self.session.flush()
+            JobService(self.session, self.settings)._associate_feature_views(
+                job.id, [definition.feature_view]
+            )
         else:
             job = JobService(self.session, self.settings).create_incremental_materialization(
                 IncrementalMaterializationRequest(

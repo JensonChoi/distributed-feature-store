@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -9,7 +10,7 @@ from typing import Any, cast
 
 import redis
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -19,14 +20,19 @@ from sqlalchemy.orm import Session
 from feature_store.artifacts import ArtifactStorage
 from feature_store.config import get_settings
 from feature_store.db import SessionLocal, init_db
-from feature_store.jobs import JobService, serialize_job
+from feature_store.jobs import JobService, serialize_attempt, serialize_job, serialize_partition
 from feature_store.models import (
     ApplyResult,
     HistoricalQuery,
     IncrementalMaterializationRequest,
+    JobAttemptPage,
+    JobCancellationRequest,
     JobKind,
+    JobPage,
+    JobPartitionPage,
     JobRequest,
     JobResponse,
+    JobStatus,
     OnlineQuery,
     QueryResponse,
     RegistryActivationRequest,
@@ -237,9 +243,38 @@ def create_incremental_materialization(
     return serialize_job(JobService(session).create_incremental_materialization(request))
 
 
-@app.get("/v1/jobs", response_model=list[JobResponse])
-def list_jobs(limit: int = 100, session: Session = Depends(get_session)) -> list[dict[str, Any]]:
-    return [serialize_job(job) for job in JobService(session).list(min(limit, 500))]
+@app.get("/v1/jobs", response_model=JobPage)
+def list_jobs(
+    status: list[JobStatus] | None = Query(default=None),
+    kind: list[JobKind] | None = Query(default=None),
+    feature_view: str | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    if feature_view is not None and not re.fullmatch(
+        r"[a-z][a-z0-9_]{1,62}@(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)",
+        feature_view,
+    ):
+        raise HTTPException(status_code=422, detail="feature_view must pin an exact version")
+    for name, value in (("created_after", created_after), ("created_before", created_before)):
+        if value is not None and value.tzinfo is None:
+            raise HTTPException(status_code=422, detail=f"{name} must include a timezone")
+    try:
+        items, next_cursor = JobService(session).list_jobs(
+            statuses=status,
+            kinds=kind,
+            feature_view=feature_view,
+            created_after=created_after,
+            created_before=created_before,
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"items": [serialize_job(job) for job in items], "next_cursor": next_cursor}
 
 
 @app.get("/v1/jobs/{job_id}", response_model=JobResponse)
@@ -248,6 +283,38 @@ def get_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, A
         return serialize_job(JobService(session).get(job_id))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+
+
+@app.get("/v1/jobs/{job_id}/attempts", response_model=JobAttemptPage)
+def get_job_attempts(
+    job_id: str,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        items, next_cursor = JobService(session).attempts(job_id, cursor=cursor, limit=limit)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"items": [serialize_attempt(item) for item in items], "next_cursor": next_cursor}
+
+
+@app.get("/v1/jobs/{job_id}/partitions", response_model=JobPartitionPage)
+def get_job_partitions(
+    job_id: str,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    try:
+        items, next_cursor = JobService(session).partitions(job_id, cursor=cursor, limit=limit)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"items": [serialize_partition(item) for item in items], "next_cursor": next_cursor}
 
 
 @app.get("/v1/jobs/{job_id}/result")
@@ -283,9 +350,15 @@ def get_job_result(
 
 
 @app.post("/v1/jobs/{job_id}:cancel", response_model=JobResponse)
-def cancel_job(job_id: str, session: Session = Depends(get_session)) -> dict[str, Any]:
+def cancel_job(
+    job_id: str,
+    request: JobCancellationRequest | None = Body(default=None),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
     try:
-        return serialize_job(JobService(session).cancel(job_id))
+        return serialize_job(
+            JobService(session).cancel(job_id, request.reason if request else None)
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
     except ValueError as exc:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -12,8 +13,13 @@ from feature_store.models import (
     ApplyResult,
     HistoricalQuery,
     IncrementalMaterializationRequest,
+    JobAttemptPage,
+    JobKind,
+    JobPage,
+    JobPartitionPage,
     JobRequest,
     JobResponse,
+    JobStatus,
     Observation,
     OnlineQuery,
     QueryResponse,
@@ -208,10 +214,70 @@ class FeatureStoreClient:
         response.raise_for_status()
         return JobResponse.model_validate(response.json())
 
-    def jobs(self) -> list[JobResponse]:
-        response = self._client.get("/v1/jobs")
+    def jobs(
+        self,
+        *,
+        status: list[JobStatus | str] | None = None,
+        kind: list[JobKind | str] | None = None,
+        feature_view: str | None = None,
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> JobPage:
+        params: dict[str, Any] = {
+            "status": [str(value) for value in status or []],
+            "kind": [str(value) for value in kind or []],
+        }
+        for key, value in (
+            ("feature_view", feature_view),
+            ("created_after", created_after.isoformat() if created_after else None),
+            ("created_before", created_before.isoformat() if created_before else None),
+            ("cursor", cursor),
+        ):
+            if value is not None:
+                params[key] = value
+        params["limit"] = limit
+        response = self._client.get("/v1/jobs", params=params)
         response.raise_for_status()
-        return [JobResponse.model_validate(item) for item in response.json()]
+        return JobPage.model_validate(response.json())
+
+    def iter_jobs(self, **filters: Any) -> Iterator[JobResponse]:
+        cursor = filters.pop("cursor", None)
+        while True:
+            page = self.jobs(cursor=cursor, **filters)
+            yield from page.items
+            if page.next_cursor is None:
+                return
+            cursor = page.next_cursor
+
+    def job_attempts(
+        self, job_id: str, *, cursor: str | None = None, limit: int = 50
+    ) -> JobAttemptPage:
+        params: dict[str, str | int] = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = self._client.get(f"/v1/jobs/{job_id}/attempts", params=params)
+        response.raise_for_status()
+        return JobAttemptPage.model_validate(response.json())
+
+    def job_partitions(
+        self, job_id: str, *, cursor: str | None = None, limit: int = 50
+    ) -> JobPartitionPage:
+        params: dict[str, str | int] = {"limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = self._client.get(f"/v1/jobs/{job_id}/partitions", params=params)
+        response.raise_for_status()
+        return JobPartitionPage.model_validate(response.json())
+
+    def cancel_job(self, job_id: str, reason: str | None = None) -> JobResponse:
+        if reason is None:
+            response = self._client.post(f"/v1/jobs/{job_id}:cancel")
+        else:
+            response = self._client.post(f"/v1/jobs/{job_id}:cancel", json={"reason": reason})
+        response.raise_for_status()
+        return JobResponse.model_validate(response.json())
 
     def retry_job(self, job_id: str) -> JobResponse:
         response = self._client.post(f"/v1/jobs/{job_id}:retry")
@@ -227,9 +293,7 @@ class FeatureStoreClient:
         return ScheduleResponse.model_validate(response.json())
 
     def schedules(self, *, include_deleted: bool = False) -> list[ScheduleResponse]:
-        response = self._client.get(
-            "/v1/schedules", params={"include_deleted": include_deleted}
-        )
+        response = self._client.get("/v1/schedules", params={"include_deleted": include_deleted})
         response.raise_for_status()
         return [ScheduleResponse.model_validate(item) for item in response.json()]
 

@@ -7,9 +7,11 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -86,6 +88,7 @@ class JobRecord(Base):
                 "schedule_id IS NOT NULL AND status IN ('pending', 'retrying', 'running')"
             ),
         ),
+        Index("ix_jobs_created_at_id", "created_at", "id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -128,6 +131,76 @@ class JobRecord(Base):
     scheduled_for: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
+    progress_phase: Mapped[str] = mapped_column(String(32), default="queued")
+    completed_units: Mapped[int] = mapped_column(default=0)
+    total_units: Mapped[int] = mapped_column(default=1)
+    current_partition: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    progress_updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    execution_number: Mapped[int] = mapped_column(default=1)
+    cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class JobFeatureViewRecord(Base):
+    __tablename__ = "job_feature_views"
+    __table_args__ = (Index("ix_job_feature_views_view_job", "feature_view", "job_id"),)
+
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True
+    )
+    feature_view: Mapped[str] = mapped_column(String(160), primary_key=True)
+
+
+class JobAttemptRecord(Base):
+    __tablename__ = "job_attempts"
+    __table_args__ = (
+        UniqueConstraint("job_id", "execution_number", "attempt_number"),
+        CheckConstraint("execution_number > 0", name="ck_job_attempt_execution_positive"),
+        CheckConstraint("attempt_number > 0", name="ck_job_attempt_number_positive"),
+        Index("ix_job_attempts_job_started", "job_id", "started_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), index=True
+    )
+    execution_number: Mapped[int] = mapped_column(Integer)
+    attempt_number: Mapped[int] = mapped_column(Integer)
+    outcome: Mapped[str] = mapped_column(String(32), default="running", index=True)
+    worker_id: Mapped[str] = mapped_column(String(128))
+    lease_token: Mapped[str] = mapped_column(String(36))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class JobPartitionRunRecord(Base):
+    __tablename__ = "job_partition_runs"
+    __table_args__ = (
+        UniqueConstraint("attempt_id", "partition_start", "partition_end"),
+        CheckConstraint("partition_start < partition_end", name="ck_job_partition_valid_range"),
+        CheckConstraint("row_count IS NULL OR row_count >= 0", name="ck_job_partition_rows"),
+        Index("ix_job_partition_runs_job_start", "job_id", "partition_start", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), index=True
+    )
+    attempt_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("job_attempts.id", ondelete="CASCADE"), index=True
+    )
+    lease_token: Mapped[str] = mapped_column(String(36))
+    partition_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    partition_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(32), default="running", index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ScheduleRecord(Base):

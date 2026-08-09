@@ -62,7 +62,8 @@ Postgres stores three kinds of state:
 - Immutable registry records for entities, batch sources, stream sources, feature views, and
   feature services.
 - Durable backfill, materialization, offline-append, and historical-query jobs, including status,
-  checkpoints, and private artifact references.
+  checkpoints, progress, execution cycles, cancellation metadata, and private artifact references.
+- Indexed job-to-feature-view snapshots plus durable attempt and daily backfill-partition history.
 - A durable stream-event ledger keyed by feature view and event ID.
 - Incremental materialization state per exact feature-view version, including the successful
   cutoff watermark, source freshness, active reservation, and last successful job.
@@ -82,15 +83,21 @@ Retryable failures use bounded exponential backoff (5 seconds, then 10 seconds, 
 and stop after the job's snapshotted three-attempt budget. Deterministic registry, payload,
 schema, Delta-content, Arrow-validation, and DuckDB-query failures terminate immediately.
 Expired final attempts become `exhausted`; operators may manually reset either `failed` or
-`exhausted` jobs. Backfills remain checkpointed in daily chunks. See
+`exhausted` jobs. Automatic attempts share an execution number; a manual reset increments it and
+resets only that cycle's attempt budget. Backfills remain checkpointed in daily chunks and each
+real chunk has a lease-fenced partition-run record. See
 [`registry.py`](../src/feature_store/registry.py), [`jobs.py`](../src/feature_store/jobs.py), and
 [`worker.py`](../src/feature_store/worker.py).
 
-Job API responses expose attempt counts, the next eligible attempt, worker ownership, lease
-expiry, last heartbeat, and failure classification; the lease token is private and never
-serialized. `started_at` is the latest attempt start, while `finished_at` is reserved for
+Job API responses expose structured progress, pinned feature views, execution and attempt counts,
+the next eligible attempt, worker ownership, lease expiry, cancellation metadata, and failure
+classification; the lease token is private and never serialized. Cursor discovery is ordered by
+`(created_at, id)` descending and uses an indexed feature-view association instead of inspecting
+JSON payloads. `started_at` is the latest attempt start, while `finished_at` is reserved for
 terminal states. Cancellation accepts pending, retrying, or running work, and manual retry
-accepts failed or exhausted work.
+accepts failed or exhausted work. Claiming creates an attempt in the same transaction; completion,
+failure, partition updates, cancellation, and lease-expiry recovery close history with the owning
+lease token.
 
 ## Offline and batch path
 
