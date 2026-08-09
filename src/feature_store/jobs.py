@@ -86,6 +86,8 @@ def serialize_job(job: JobRecord) -> dict[str, Any]:
         "created_at": job.created_at,
         "started_at": job.started_at,
         "finished_at": job.finished_at,
+        "schedule_id": job.schedule_id,
+        "scheduled_for": _as_utc(job.scheduled_for) if job.scheduled_for else None,
         "artifact_expires_at": job.artifact_expires_at,
         "artifacts_cleaned_at": job.artifacts_cleaned_at,
         "result": result,
@@ -169,6 +171,9 @@ class JobService:
         request: IncrementalMaterializationRequest,
         *,
         now: datetime | None = None,
+        commit: bool = True,
+        schedule_id: str | None = None,
+        scheduled_for: datetime | None = None,
     ) -> JobRecord:
         submitted_at = _as_utc(now or datetime.now(UTC))
         cutoff = _as_utc(request.end or submitted_at)
@@ -190,7 +195,8 @@ class JobService:
                     JobStatus.RETRYING,
                     JobStatus.RUNNING,
                 ):
-                    self.session.commit()
+                    if commit:
+                        self.session.commit()
                     return active
                 state.active_job_id = None
             if state is not None and state.watermark and cutoff < _as_utc(state.watermark):
@@ -214,18 +220,23 @@ class JobService:
                 },
                 checkpoints=[],
                 max_attempts=self.settings.job_max_attempts,
+                schedule_id=schedule_id,
+                scheduled_for=scheduled_for,
             )
             self.session.add(job)
             state.active_job_id = job.id
             state.updated_at = submitted_at
-            try:
-                self.session.commit()
-            except IntegrityError:
-                self.session.rollback()
-                if attempt == 0:
-                    continue
-                raise
-            self.session.refresh(job)
+            if commit:
+                try:
+                    self.session.commit()
+                except IntegrityError:
+                    self.session.rollback()
+                    if attempt == 0:
+                        continue
+                    raise
+                self.session.refresh(job)
+            else:
+                self.session.flush()
             return job
         raise RuntimeError("could not reserve incremental materialization")
 
@@ -317,6 +328,19 @@ class JobService:
                     )
             state.active_job_id = job.id
             state.updated_at = now
+        if job.schedule_id is not None:
+            active_schedule_job = self.session.scalar(
+                select(JobRecord.id).where(
+                    JobRecord.schedule_id == job.schedule_id,
+                    JobRecord.id != job.id,
+                    JobRecord.status.in_(
+                        (JobStatus.PENDING, JobStatus.RETRYING, JobStatus.RUNNING)
+                    ),
+                )
+            )
+            if active_schedule_job is not None:
+                self.session.rollback()
+                raise ValueError(f"another job from this schedule is active: {active_schedule_job}")
         result = cast(
             CursorResult[Any],
             self.session.execute(

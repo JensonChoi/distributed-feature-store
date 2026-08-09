@@ -147,9 +147,34 @@ reported as `missing`. Feature values in either case are null.
 All timestamps at system boundaries must include a timezone and are normalized to UTC. Backfill
 ranges are start-inclusive and end-exclusive.
 
-## Incremental materialization
+## Scheduled jobs and incremental materialization
 
-An external scheduler can refresh a pinned feature view without calculating a start range:
+The worker evaluates persisted five-field UTC cron schedules and enqueues ordinary durable jobs:
+
+```bash
+uv run feature-store schedule create hourly_backfill --kind backfill \
+  --cron "0 * * * *" --feature-view account_transaction_features@1.0.0 \
+  --window-seconds 3600
+uv run feature-store schedule create refresh_online --kind materialization \
+  --cron "*/5 * * * *" --feature-view account_transaction_features@1.0.0 \
+  --lookback-seconds 3600
+uv run feature-store schedule list
+uv run feature-store schedule pause refresh_online
+uv run feature-store schedule resume refresh_online
+```
+
+Creation, updates, and resumes choose the first occurrence strictly after the operation. After
+downtime, only the latest due occurrence is generated. A schedule with a pending, retrying, or
+running generated job skips all currently due occurrences. Materialization schedules also retain
+feature-view-level coalescing with manual jobs and other schedules. Pausing or deleting a schedule
+does not cancel existing jobs; deletion is soft so provenance remains and names cannot be reused.
+
+Scheduled backfills cover `[scheduled_for - window_seconds, scheduled_for)`. Scheduled
+materializations use `scheduled_for` as their incremental cutoff. Generated jobs expose
+`schedule_id` and `scheduled_for` and use the same cancellation, retry, lease-recovery, visibility,
+and execution paths as manual jobs.
+
+An incremental materialization can also be submitted directly without calculating a start range:
 
 ```bash
 uv run feature-store materialize-incremental account_transaction_features@1.0.0
@@ -159,20 +184,13 @@ The first successful run scans all offline history before its fixed submission-t
 Later runs scan from the last successful watermark minus the configured lookback through the
 new cutoff. `FS_MATERIALIZATION_LOOKBACK_SECONDS` defaults to `3600`; use
 `--lookback-seconds` for a per-run override and `--end` for a fixed UTC cutoff. Overlapping
-submissions for the same pinned version coalesce onto one active job. For example, cron can
-invoke the command every five minutes:
-
-```cron
-*/5 * * * * cd /srv/feature-store && uv run feature-store materialize-incremental account_transaction_features@1.0.0
-```
-
-The service does not run an internal recurring scheduler. Explicit range materialization
-remains available through `feature-store materialize FEATURE_VIEW START END`.
+submissions for the same pinned version coalesce onto one active job. Explicit range
+materialization remains available through `feature-store materialize FEATURE_VIEW START END`.
 
 ## Freshness and serving metrics
 
-Prometheus measures online reads/upserts, historical inline/async queries, jobs, materialization
-freshness, data quality violations, and stream processing. Served-age histograms use the
+Prometheus measures online reads/upserts, historical inline/async queries, jobs, schedules,
+materialization freshness, data quality violations, and stream processing. Served-age histograms use the
 persisted feature event time:
 online age is measured against wall-clock read time, while historical age is measured between
 the observation and selected point-in-time row. Materialization exports both watermark age and

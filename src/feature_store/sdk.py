@@ -25,6 +25,10 @@ from feature_store.models import (
     RegistryMetadataUpdate,
     RegistryPlan,
     RegistryTarget,
+    ScheduleCreate,
+    ScheduleDefinition,
+    SchedulePatch,
+    ScheduleResponse,
 )
 
 
@@ -213,6 +217,49 @@ class FeatureStoreClient:
         response = self._client.post(f"/v1/jobs/{job_id}:retry")
         response.raise_for_status()
         return JobResponse.model_validate(response.json())
+
+    def create_schedule(
+        self, name: str, cron: str, definition: ScheduleDefinition
+    ) -> ScheduleResponse:
+        request = ScheduleCreate(name=name, cron=cron, definition=definition)
+        response = self._client.post("/v1/schedules", json=request.model_dump(mode="json"))
+        response.raise_for_status()
+        return ScheduleResponse.model_validate(response.json())
+
+    def schedules(self, *, include_deleted: bool = False) -> list[ScheduleResponse]:
+        response = self._client.get(
+            "/v1/schedules", params={"include_deleted": include_deleted}
+        )
+        response.raise_for_status()
+        return [ScheduleResponse.model_validate(item) for item in response.json()]
+
+    def schedule(self, schedule_id: str) -> ScheduleResponse:
+        response = self._client.get(f"/v1/schedules/{schedule_id}")
+        response.raise_for_status()
+        return ScheduleResponse.model_validate(response.json())
+
+    def update_schedule(self, schedule_id: str, patch: SchedulePatch) -> ScheduleResponse:
+        response = self._client.patch(
+            f"/v1/schedules/{schedule_id}", json=patch.model_dump(mode="json", exclude_unset=True)
+        )
+        response.raise_for_status()
+        return ScheduleResponse.model_validate(response.json())
+
+    def pause_schedule(self, schedule_id: str) -> ScheduleResponse:
+        return self._schedule_action(schedule_id, "pause")
+
+    def resume_schedule(self, schedule_id: str) -> ScheduleResponse:
+        return self._schedule_action(schedule_id, "resume")
+
+    def delete_schedule(self, schedule_id: str) -> ScheduleResponse:
+        response = self._client.delete(f"/v1/schedules/{schedule_id}")
+        response.raise_for_status()
+        return ScheduleResponse.model_validate(response.json())
+
+    def _schedule_action(self, schedule_id: str, action: str) -> ScheduleResponse:
+        response = self._client.post(f"/v1/schedules/{schedule_id}:{action}")
+        response.raise_for_status()
+        return ScheduleResponse.model_validate(response.json())
 
     def _create_job(
         self, kind: str, feature_view: str, start: datetime, end: datetime

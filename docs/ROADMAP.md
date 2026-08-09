@@ -105,13 +105,15 @@ deprecated services, features, parent views, entities, and sources. Feature-view
 inherited by its features without cascaded writes, and asynchronous historical jobs snapshot
 their warnings for reproducible job and result metadata. Deprecated targets remain readable.
 
-## Next: developer and operator experience
-
 ### Scheduled jobs
 
-Add persisted schedules for backfills, materializations, compaction, retention, and staging
-cleanup. Scheduling should create ordinary durable jobs so execution and recovery continue to
-use one mechanism.
+Persisted five-field UTC schedules now generate durable trailing-window backfills and incremental
+materializations. Missed runs coalesce, each schedule has at most one active generated job, and
+the existing materialization reservation coalesces work across manual and scheduled submissions.
+Typed REST, SDK, and CLI lifecycle operations support edits, pause/resume, and soft deletion while
+jobs retain schedule provenance. Bounded metrics expose evaluation outcomes and schedule counts.
+
+## Next: developer and operator experience
 
 ### Better job operations
 

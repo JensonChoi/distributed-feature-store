@@ -8,7 +8,7 @@ from types import TracebackType
 from typer.testing import CliRunner
 
 from feature_store.cli import app
-from feature_store.models import RegistryPlan, RegistryPlanSummary
+from feature_store.models import BackfillScheduleDefinition, RegistryPlan, RegistryPlanSummary
 
 
 def test_job_result_command_streams_to_requested_output(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -80,6 +80,44 @@ def test_materialize_incremental_command_forwards_optional_window(monkeypatch) -
         "end": datetime(2025, 1, 2, tzinfo=UTC),
         "lookback_seconds": 120,
     }
+
+
+def test_schedule_create_command_builds_discriminated_definition(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def create_schedule(self, name: str, cron: str, definition: object) -> dict[str, str]:
+            captured.update(name=name, cron=cron, definition=definition)
+            return {"id": "schedule-1"}
+
+    monkeypatch.setattr("feature_store.cli.FeatureStoreClient", FakeClient)
+    result = CliRunner().invoke(
+        app,
+        [
+            "schedule",
+            "create",
+            "hourly_backfill",
+            "--cron",
+            "0 * * * *",
+            "--kind",
+            "backfill",
+            "--feature-view",
+            "account_stats@1.0.0",
+            "--window-seconds",
+            "3600",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    definition = captured["definition"]
+    assert isinstance(definition, BackfillScheduleDefinition)
+    assert definition.kind == "backfill"
+    assert definition.window_seconds == 3600
 
 
 def test_nested_registry_commands_and_legacy_aliases(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]

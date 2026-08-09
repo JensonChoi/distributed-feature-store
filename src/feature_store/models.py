@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -335,6 +335,79 @@ class IncrementalMaterializationRequest(StrictModel):
         if value is not None and value.tzinfo is None:
             raise ValueError("end must include a timezone")
         return value
+
+
+class ScheduleKind(StrEnum):
+    BACKFILL = "backfill"
+    MATERIALIZATION = "materialization"
+
+
+class ScheduleState(StrEnum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    DELETED = "deleted"
+
+
+class BackfillScheduleDefinition(StrictModel):
+    kind: Literal[ScheduleKind.BACKFILL] = ScheduleKind.BACKFILL
+    feature_view: str
+    window_seconds: int = Field(gt=0, le=31_536_000)
+
+
+class MaterializationScheduleDefinition(StrictModel):
+    kind: Literal[ScheduleKind.MATERIALIZATION] = ScheduleKind.MATERIALIZATION
+    feature_view: str
+    lookback_seconds: int | None = Field(default=None, ge=0, le=2_592_000)
+
+
+ScheduleDefinition = Annotated[
+    BackfillScheduleDefinition | MaterializationScheduleDefinition,
+    Field(discriminator="kind"),
+]
+
+
+class ScheduleCreate(StrictModel):
+    name: str
+    cron: str
+    definition: ScheduleDefinition
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        if not NAME_PATTERN.fullmatch(value):
+            raise ValueError("schedule name must be lowercase snake_case")
+        return value
+
+
+class SchedulePatch(StrictModel):
+    cron: str | None = None
+    window_seconds: int | None = Field(default=None, gt=0, le=31_536_000)
+    lookback_seconds: int | None = Field(default=None, ge=0, le=2_592_000)
+
+    @model_validator(mode="after")
+    def not_empty(self) -> SchedulePatch:
+        if not self.model_fields_set:
+            raise ValueError("schedule patch must set at least one field")
+        if "cron" in self.model_fields_set and self.cron is None:
+            raise ValueError("cron cannot be null")
+        if "window_seconds" in self.model_fields_set and self.window_seconds is None:
+            raise ValueError("window_seconds cannot be null")
+        return self
+
+
+class ScheduleResponse(StrictModel):
+    id: str
+    name: str
+    cron: str
+    timezone: Literal["UTC"] = "UTC"
+    definition: ScheduleDefinition
+    state: ScheduleState
+    next_run_at: datetime | None
+    last_scheduled_at: datetime | None
+    last_job_id: str | None
+    created_at: datetime
+    updated_at: datetime
+    deleted_at: datetime | None = None
 
 
 class StreamFeatureEvent(StrictModel):
@@ -688,6 +761,8 @@ class JobResponse(StrictModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    schedule_id: str | None = None
+    scheduled_for: datetime | None = None
     artifact_expires_at: datetime | None = None
     artifacts_cleaned_at: datetime | None = None
     result: HistoricalResult | MaterializationSummary | DataQualitySummary | None = None

@@ -197,3 +197,42 @@ def test_registry_lifecycle_migration_preserves_records_and_downgrades_sqlite(
     assert "registry_records" in inspect(engine).get_table_names()
     engine.dispose()
     get_settings.cache_clear()
+
+
+def test_scheduled_jobs_migration_preserves_jobs_and_downgrades_sqlite(
+    tmp_path: Path, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    database_path = tmp_path / "scheduled-jobs.db"
+    database_url = f"sqlite:///{database_path}"
+    monkeypatch.setenv("FS_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    config = Config("alembic.ini")
+    command.upgrade(config, "0006")
+    engine = make_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO jobs (id, kind, status, payload, checkpoints, created_at, "
+                "attempt_count, max_attempts) VALUES "
+                "('existing', 'backfill', 'succeeded', '{}', '[]', "
+                "'2025-01-01 00:00:00', 1, 3)"
+            )
+        )
+
+    command.upgrade(config, "0007")
+    assert "schedules" in inspect(engine).get_table_names()
+    columns = {column["name"] for column in inspect(engine).get_columns("jobs")}
+    assert {"schedule_id", "scheduled_for"} <= columns
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT id, schedule_id, scheduled_for FROM jobs WHERE id='existing'")
+        ).one()
+    assert row == ("existing", None, None)
+
+    command.downgrade(config, "0006")
+    assert "schedules" not in inspect(engine).get_table_names()
+    columns = {column["name"] for column in inspect(engine).get_columns("jobs")}
+    assert "schedule_id" not in columns
+    assert "scheduled_for" not in columns
+    engine.dispose()
+    get_settings.cache_clear()

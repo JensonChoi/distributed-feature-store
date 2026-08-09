@@ -181,7 +181,9 @@ and bounded enums such as operation, status, outcome, and dead-letter reason.
 Online serving observes the wall-clock age of Redis values. Historical joins compute an
 internal age from observation time to the selected feature event, observe it, and remove the
 column before constructing any API or Parquet result. Database-backed gauges expose active job
-queues, incremental materialization watermark/source age, and pending/staged ledger backlog.
+queues, active/paused/overdue schedules, incremental materialization watermark/source age, and
+pending/staged ledger backlog. Schedule evaluation counters use only fixed outcome labels;
+schedule IDs and names are never metric labels.
 The stream consumer categorizes dead letters as `validation`, `identity_conflict`, or
 `processing_failure`; exception text remains only in logs and DLQ headers.
 
@@ -201,8 +203,14 @@ equal values are reported separately.
 
 Only the lease-fenced success transaction advances the watermark and publishes source
 freshness. Automatic retries retain the reservation; cancellation or terminal exhaustion
-releases it, and manual retry must reacquire it. External cron or another scheduler submits
-incremental jobs—the service intentionally does not persist or execute recurring schedules.
+releases it, and manual retry must reacquire it.
+
+The worker evaluates persisted UTC schedules. It locks due rows, coalesces missed occurrences to
+the latest due minute, atomically creates a normal job and advances the next occurrence, and skips
+due work while that schedule has an active generated job. Incremental schedules additionally use
+the feature-view reservation, so manual or differently scheduled work can satisfy the concurrency
+guard without acquiring schedule provenance. Failed enqueue transactions leave the schedule due
+for a later polling cycle.
 
 ## Local deployment
 

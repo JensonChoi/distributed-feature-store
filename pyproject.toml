@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
   "alembic>=1.14",
   "confluent-kafka>=2.6",
+  "croniter>=6.0,<7.0",
   "deltalake>=1.0",
   "duckdb>=1.2",
   "fastapi>=0.115",

@@ -96,3 +96,46 @@ def test_incremental_materialization_api_coalesces_active_submissions(
     finally:
         client.close()
         app.dependency_overrides.clear()
+
+
+def test_schedule_api_exposes_typed_lifecycle_and_soft_deleted_listing(
+    session: Session, manifest: RegistryManifest
+) -> None:
+    def override_session() -> Iterator[Session]:
+        yield session
+
+    app.dependency_overrides[get_session] = override_session
+    client = TestClient(app, raise_server_exceptions=False)
+    try:
+        Registry(session).apply(manifest)
+        created = client.post(
+            "/v1/schedules",
+            json={
+                "name": "account_backfill",
+                "cron": "0 * * * *",
+                "definition": {
+                    "kind": "backfill",
+                    "feature_view": "account_stats@1.0.0",
+                    "window_seconds": 3600,
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        schedule = created.json()
+        assert schedule["timezone"] == "UTC"
+        assert schedule["state"] == "active"
+        assert schedule["next_run_at"].endswith("Z")
+
+        patched = client.patch(
+            f"/v1/schedules/{schedule['id']}", json={"window_seconds": 7200}
+        )
+        assert patched.status_code == 200
+        assert patched.json()["definition"]["window_seconds"] == 7200
+        assert client.post(f"/v1/schedules/{schedule['id']}:pause").json()["state"] == "paused"
+        assert client.post(f"/v1/schedules/{schedule['id']}:resume").json()["state"] == "active"
+        assert client.delete(f"/v1/schedules/{schedule['id']}").json()["state"] == "deleted"
+        assert client.get("/v1/schedules").json() == []
+        assert len(client.get("/v1/schedules", params={"include_deleted": True}).json()) == 1
+    finally:
+        client.close()
+        app.dependency_overrides.clear()

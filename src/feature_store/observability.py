@@ -9,8 +9,8 @@ from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, Histo
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from feature_store.db import JobRecord, MaterializationState, StreamEventRecord
-from feature_store.models import JobStatus, StreamEventState
+from feature_store.db import JobRecord, MaterializationState, ScheduleRecord, StreamEventRecord
+from feature_store.models import JobStatus, ScheduleState, StreamEventState
 
 
 class Metrics:
@@ -123,6 +123,27 @@ class Metrics:
             ["status"],
             registry=registry,
         )
+        self.schedule_evaluations = Counter(
+            "feature_store_schedule_evaluations_total",
+            "Due schedule evaluations by bounded outcome.",
+            ["outcome"],
+            registry=registry,
+        )
+        self.schedules_active = Gauge(
+            "feature_store_schedules_active",
+            "Active schedules.",
+            registry=registry,
+        )
+        self.schedules_paused = Gauge(
+            "feature_store_schedules_paused",
+            "Paused schedules.",
+            registry=registry,
+        )
+        self.schedules_overdue = Gauge(
+            "feature_store_schedules_overdue",
+            "Active schedules whose next occurrence is due.",
+            registry=registry,
+        )
         self.materialization_watermark_age = Gauge(
             "feature_store_materialization_watermark_age_seconds",
             "Age of each materialization watermark.",
@@ -218,6 +239,23 @@ def update_operational_gauges(
         metrics.job_queue_depth.labels(status).set(count)
         age = max(0.0, (observed_at - _utc(oldest)).total_seconds()) if oldest else 0.0
         metrics.job_oldest_age.labels(status).set(age)
+
+    active_schedules = session.scalar(
+        select(func.count(ScheduleRecord.id)).where(ScheduleRecord.state == ScheduleState.ACTIVE)
+    )
+    paused_schedules = session.scalar(
+        select(func.count(ScheduleRecord.id)).where(ScheduleRecord.state == ScheduleState.PAUSED)
+    )
+    overdue_schedules = session.scalar(
+        select(func.count(ScheduleRecord.id)).where(
+            ScheduleRecord.state == ScheduleState.ACTIVE,
+            ScheduleRecord.next_run_at.is_not(None),
+            ScheduleRecord.next_run_at <= observed_at,
+        )
+    )
+    metrics.schedules_active.set(active_schedules or 0)
+    metrics.schedules_paused.set(paused_schedules or 0)
+    metrics.schedules_overdue.set(overdue_schedules or 0)
 
     for ledger_state in (StreamEventState.PENDING, StreamEventState.STAGED):
         count, oldest = session.execute(

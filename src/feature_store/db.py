@@ -20,7 +20,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from feature_store.config import get_settings
-from feature_store.models import JobStatus, StreamEventState
+from feature_store.models import JobStatus, ScheduleState, StreamEventState
 
 
 class Base(DeclarativeBase):
@@ -74,6 +74,19 @@ class RegistryLifecycleRecord(Base):
 
 class JobRecord(Base):
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index(
+            "uq_jobs_active_schedule",
+            "schedule_id",
+            unique=True,
+            sqlite_where=text(
+                "schedule_id IS NOT NULL AND status IN ('pending', 'retrying', 'running')"
+            ),
+            postgresql_where=text(
+                "schedule_id IS NOT NULL AND status IN ('pending', 'retrying', 'running')"
+            ),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     kind: Mapped[str] = mapped_column(String(32), index=True)
@@ -109,6 +122,38 @@ class JobRecord(Base):
     artifacts_cleaned_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    schedule_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("schedules.id"), nullable=True, index=True
+    )
+    scheduled_for: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+
+
+class ScheduleRecord(Base):
+    __tablename__ = "schedules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(63), unique=True, index=True)
+    cron: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    feature_view: Mapped[str] = mapped_column(String(160), index=True)
+    definition: Mapped[dict[str, Any]] = mapped_column(JSON)
+    state: Mapped[str] = mapped_column(String(32), default=ScheduleState.ACTIVE, index=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_scheduled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class StreamEventRecord(Base):

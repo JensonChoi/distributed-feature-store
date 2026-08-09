@@ -9,12 +9,22 @@ import typer
 import yaml
 from pydantic import ValidationError
 
-from feature_store.models import RegistryMetadataPatch, RegistryObjectKind, RegistryTarget
+from feature_store.models import (
+    BackfillScheduleDefinition,
+    MaterializationScheduleDefinition,
+    RegistryMetadataPatch,
+    RegistryObjectKind,
+    RegistryTarget,
+    ScheduleDefinition,
+    SchedulePatch,
+)
 from feature_store.sdk import FeatureStoreClient
 
 app = typer.Typer(no_args_is_help=True, help="Operate the distributed feature store.")
 registry_app = typer.Typer(no_args_is_help=True, help="Validate and manage registry objects.")
 app.add_typer(registry_app, name="registry")
+schedule_app = typer.Typer(no_args_is_help=True, help="Manage durable UTC job schedules.")
+app.add_typer(schedule_app, name="schedule")
 
 
 def _print(value: object) -> None:
@@ -235,6 +245,92 @@ def materialize_incremental(
 def jobs() -> None:
     with FeatureStoreClient() as client:
         _print(client.jobs())
+
+
+@schedule_app.command("create")
+def schedule_create(
+    name: str,
+    cron: Annotated[str, typer.Option(help="Five-field UTC cron expression")],
+    feature_view: Annotated[str, typer.Option()],
+    kind: Annotated[str, typer.Option(help="backfill or materialization")],
+    window_seconds: Annotated[int | None, typer.Option(min=1)] = None,
+    lookback_seconds: Annotated[int | None, typer.Option(min=0)] = None,
+) -> None:
+    if kind == "backfill":
+        if window_seconds is None or lookback_seconds is not None:
+            raise typer.BadParameter("backfill requires --window-seconds only")
+        definition: ScheduleDefinition = BackfillScheduleDefinition(
+            feature_view=feature_view, window_seconds=window_seconds
+        )
+    elif kind == "materialization":
+        if window_seconds is not None:
+            raise typer.BadParameter("materialization does not accept --window-seconds")
+        definition = MaterializationScheduleDefinition(
+            feature_view=feature_view, lookback_seconds=lookback_seconds
+        )
+    else:
+        raise typer.BadParameter("--kind must be backfill or materialization")
+    with FeatureStoreClient() as client:
+        _print(client.create_schedule(name, cron, definition))
+
+
+@schedule_app.command("list")
+def schedule_list(
+    include_deleted: Annotated[bool, typer.Option()] = False,
+) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.schedules(include_deleted=include_deleted))
+
+
+@schedule_app.command("describe")
+def schedule_describe(schedule_id: str) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.schedule(schedule_id))
+
+
+@schedule_app.command("update")
+def schedule_update(
+    schedule_id: str,
+    cron: Annotated[str | None, typer.Option()] = None,
+    window_seconds: Annotated[int | None, typer.Option(min=1)] = None,
+    lookback_seconds: Annotated[int | None, typer.Option(min=0)] = None,
+    clear_lookback: Annotated[bool, typer.Option()] = False,
+) -> None:
+    if lookback_seconds is not None and clear_lookback:
+        raise typer.BadParameter("--lookback-seconds and --clear-lookback cannot be combined")
+    values: dict[str, object] = {
+        key: value
+        for key, value in {
+            "cron": cron,
+            "window_seconds": window_seconds,
+            "lookback_seconds": lookback_seconds,
+        }.items()
+        if value is not None
+    }
+    if clear_lookback:
+        values["lookback_seconds"] = None
+    if not values:
+        raise typer.BadParameter("provide a field to update")
+    with FeatureStoreClient() as client:
+        _print(client.update_schedule(schedule_id, SchedulePatch.model_validate(values)))
+
+
+@schedule_app.command("pause")
+def schedule_pause(schedule_id: str) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.pause_schedule(schedule_id))
+
+
+@schedule_app.command("resume")
+def schedule_resume(schedule_id: str) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.resume_schedule(schedule_id))
+
+
+@schedule_app.command("delete")
+def schedule_delete(schedule_id: str) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.delete_schedule(schedule_id))
 
 
 @app.command()
