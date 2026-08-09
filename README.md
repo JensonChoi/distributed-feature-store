@@ -170,6 +170,18 @@ downloadable. Operators may configure `FS_JOB_LOGS_URL_TEMPLATE` and
 `{feature_view}`, or `{schedule_id}`. Placeholder values are URL-escaped; unconfigured links are
 omitted. These links do not add per-job Prometheus labels.
 
+## Feature discovery UI
+
+The API serves a read-only discovery workspace at [http://localhost:8000/ui](http://localhost:8000/ui).
+It provides searchable entities, batch and stream sources, every pinned feature-view version,
+feature services, derived dependency lineage, per-view materialization freshness, and recent job
+progress. Selecting a catalog object opens its ownership, tags, lifecycle, provenance, and
+immutable specification without exposing mutation controls.
+
+The UI loads one typed `GET /v1/discovery` snapshot from the same process, so it needs no separate
+frontend service or build tool. Registry writes, lifecycle changes, backfills, retries, and
+cancellation remain API-, SDK-, and CLI-only until authentication and audit behavior are defined.
+
 ## Point-in-time semantics
 
 For every observation and feature view, retrieval selects the row with the greatest feature

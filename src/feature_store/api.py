@@ -6,13 +6,15 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 import redis
 import uvicorn
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -20,9 +22,11 @@ from sqlalchemy.orm import Session
 from feature_store.artifacts import ArtifactStorage
 from feature_store.config import get_settings
 from feature_store.db import SessionLocal, init_db
+from feature_store.discovery import DiscoveryService
 from feature_store.jobs import JobService, serialize_attempt, serialize_job, serialize_partition
 from feature_store.models import (
     ApplyResult,
+    DiscoveryResponse,
     HistoricalQuery,
     IncrementalMaterializationRequest,
     JobAttemptPage,
@@ -78,6 +82,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+UI_DIRECTORY = Path(__file__).with_name("ui")
+app.mount("/ui/assets", StaticFiles(directory=UI_DIRECTORY), name="discovery-ui-assets")
+
 
 @app.middleware("http")
 async def observe_requests(request: Request, call_next: Any) -> Response:
@@ -125,6 +132,17 @@ def ready(session: Session = Depends(get_session)) -> dict[str, str]:
 @app.get("/metrics", include_in_schema=False)
 def metrics() -> Response:
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/ui", include_in_schema=False)
+@app.get("/ui/", include_in_schema=False)
+def discovery_ui() -> FileResponse:
+    return FileResponse(UI_DIRECTORY / "index.html", media_type="text/html")
+
+
+@app.get("/v1/discovery", response_model=DiscoveryResponse)
+def discovery(session: Session = Depends(get_session)) -> DiscoveryResponse:
+    return DiscoveryService(session).snapshot()
 
 
 @app.post("/v1/registry/apply", response_model=ApplyResult)
