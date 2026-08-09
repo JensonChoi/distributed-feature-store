@@ -137,6 +137,39 @@ deletes expired artifact prefixes every `FS_ARTIFACT_CLEANUP_INTERVAL_SECONDS`; 
 result metadata remain available after cleanup. Failed or exhausted jobs may be retried only
 before their artifacts expire.
 
+## Job operations
+
+`GET /v1/jobs` returns `{items, next_cursor}` in newest-first `(created_at, id)` order. Its
+default page size is 50 and maximum is 200. Repeat `status` or `kind` query parameters to match
+any supplied value; `feature_view` is an exact pinned-view match. `created_after` is inclusive,
+`created_before` is exclusive, and both require timezone-aware values. Pass `next_cursor` back as
+`cursor` with the same filters to continue a stable traversal.
+
+Every job snapshots its associated pinned views and reports structured progress: phase,
+completed and total units, percentage, current partition, and update time. Backfill units are
+the real daily chunks and survive automatic or manual retries through checkpoints. Other job
+kinds have one unit and do not create artificial partition records. Attempt history is available
+at `/v1/jobs/{id}/attempts`; daily backfill-run history is at `/v1/jobs/{id}/partitions`.
+
+Automatic retries consume the attempt budget inside one `execution_number`. A manual retry starts
+a new execution number and resets that cycle's attempt budget while retaining attempt, partition,
+checkpoint, and latest cancellation metadata. Cancellation accepts either an empty body or
+`{"reason": "..."}`. A running attempt is closed as cancelled; queued cancellation records only
+job-level metadata.
+
+```bash
+uv run feature-store jobs --status retrying --status running --kind backfill --limit 50
+uv run feature-store job-attempts JOB_ID
+uv run feature-store job-partitions JOB_ID
+uv run feature-store job-cancel JOB_ID --reason "superseded by corrected input"
+```
+
+Job responses always link to their own attempt and partition resources and add a result link when
+downloadable. Operators may configure `FS_JOB_LOGS_URL_TEMPLATE` and
+`FS_JOB_METRICS_URL_TEMPLATE` with HTTP(S) URLs containing `{job_id}`, `{kind}`, `{status}`,
+`{feature_view}`, or `{schedule_id}`. Placeholder values are URL-escaped; unconfigured links are
+omitted. These links do not add per-job Prometheus labels.
+
 ## Point-in-time semantics
 
 For every observation and feature view, retrieval selects the row with the greatest feature

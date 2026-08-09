@@ -113,13 +113,16 @@ the existing materialization reservation coalesces work across manual and schedu
 Typed REST, SDK, and CLI lifecycle operations support edits, pause/resume, and soft deletion while
 jobs retain schedule provenance. Bounded metrics expose evaluation outcomes and schedule counts.
 
-## Next: developer and operator experience
-
 ### Better job operations
 
-Expose paginated filtering by status, kind, feature view, and creation time. Add structured
-progress, per-partition timing, retry history, cancellation reasons, and links to relevant logs
-or metrics.
+Cursor-paginated discovery now filters by repeated status/kind, exact pinned feature view, and UTC
+creation boundaries. Responses include feature-view snapshots, structured progress, execution
+cycles, cancellation metadata, and navigational or configured observability links. Durable,
+lease-fenced attempt history records every worker claim and daily partition history records real
+backfill chunks. REST, typed SDK, and CLI operations expose both histories and optional
+cancellation reasons without adding high-cardinality metrics.
+
+## Next: developer and operator experience
 
 ### Feature discovery UI
 

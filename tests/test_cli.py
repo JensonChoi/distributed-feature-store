@@ -82,6 +82,49 @@ def test_materialize_incremental_command_forwards_optional_window(monkeypatch) -
     }
 
 
+def test_job_operation_commands_forward_filters_reason_and_pagination(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    calls: list[tuple[str, object]] = []
+
+    class FakeClient:
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def jobs(self, **kwargs: object) -> dict[str, object]:
+            calls.append(("jobs", kwargs))
+            return {"items": [], "next_cursor": None}
+
+        def cancel_job(self, job_id: str, reason: str | None = None) -> dict[str, str]:
+            calls.append(("cancel", (job_id, reason)))
+            return {"id": job_id}
+
+        def job_attempts(self, job_id: str, **kwargs: object) -> dict[str, object]:
+            calls.append(("attempts", (job_id, kwargs)))
+            return {"items": [], "next_cursor": None}
+
+        def job_partitions(self, job_id: str, **kwargs: object) -> dict[str, object]:
+            calls.append(("partitions", (job_id, kwargs)))
+            return {"items": [], "next_cursor": None}
+
+    monkeypatch.setattr("feature_store.cli.FeatureStoreClient", FakeClient)
+    runner = CliRunner()
+    commands = [
+        ["jobs", "--status", "pending", "--kind", "backfill", "--limit", "10"],
+        ["job-cancel", "job-1", "--reason", "maintenance"],
+        ["job-attempts", "job-1", "--cursor", "next", "--limit", "5"],
+        ["job-partitions", "job-1", "--limit", "6"],
+    ]
+    for command in commands:
+        result = runner.invoke(app, command)
+        assert result.exit_code == 0, result.output
+    assert calls[0][1]["status"] == ["pending"]  # type: ignore[index]
+    assert calls[1] == ("cancel", ("job-1", "maintenance"))
+    assert calls[2] == ("attempts", ("job-1", {"cursor": "next", "limit": 5}))
+    assert calls[3] == ("partitions", ("job-1", {"cursor": None, "limit": 6}))
+
+
 def test_schedule_create_command_builds_discriminated_definition(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     captured: dict[str, object] = {}
 

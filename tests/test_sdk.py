@@ -16,6 +16,28 @@ from feature_store.models import (
 from feature_store.sdk import FeatureStoreClient
 
 
+def _job_response(job_id: str, *, status: str = "pending") -> dict[str, object]:
+    return {
+        "id": job_id,
+        "kind": "backfill",
+        "status": status,
+        "payload": {},
+        "checkpoints": [],
+        "error": None,
+        "failure_kind": None,
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "next_attempt_at": None,
+        "worker_id": None,
+        "lease_expires_at": None,
+        "last_heartbeat_at": None,
+        "created_at": "2025-01-01T00:00:00Z",
+        "started_at": None,
+        "finished_at": None,
+        "result": None,
+    }
+
+
 def test_sdk_uses_versioned_online_contract() -> None:
     captured: dict[str, object] = {}
 
@@ -81,9 +103,7 @@ def test_sdk_creates_typed_schedule() -> None:
         result = client.create_schedule(
             "account_backfill",
             "0 * * * *",
-            BackfillScheduleDefinition(
-                feature_view="account_stats@1.0.0", window_seconds=3600
-            ),
+            BackfillScheduleDefinition(feature_view="account_stats@1.0.0", window_seconds=3600),
         )
     assert captured["path"] == "/v1/schedules"
     assert result.definition.kind == "backfill"
@@ -189,6 +209,68 @@ def test_sdk_streams_job_result_to_file(tmp_path: Path) -> None:
         returned = client.download_job_result("job-1", output, chunk_size=3)
     assert returned == output
     assert output.read_bytes() == content
+
+
+def test_sdk_iterates_typed_job_pages_and_forwards_repeated_filters() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        cursor = request.url.params.get("cursor")
+        if cursor is None:
+            return httpx.Response(
+                200, json={"items": [_job_response("job-2")], "next_cursor": "next"}
+            )
+        return httpx.Response(200, json={"items": [_job_response("job-1")], "next_cursor": None})
+
+    with FeatureStoreClient(
+        "http://feature-store", transport=httpx.MockTransport(handler)
+    ) as client:
+        jobs = list(client.iter_jobs(status=["pending", "retrying"], kind=["backfill"], limit=1))
+    assert [job.id for job in jobs] == ["job-2", "job-1"]
+    assert requests[0].url.params.get_list("status") == ["pending", "retrying"]
+    assert requests[1].url.params["cursor"] == "next"
+
+
+def test_sdk_parses_history_pages_and_optional_cancellation_reason() -> None:
+    calls: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, request.content))
+        if request.url.path.endswith("/attempts"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "attempt-1",
+                            "job_id": "job-1",
+                            "execution_number": 1,
+                            "attempt_number": 1,
+                            "outcome": "succeeded",
+                            "worker_id": "worker",
+                            "started_at": "2025-01-01T00:00:00Z",
+                            "finished_at": "2025-01-01T00:01:00Z",
+                            "failure_kind": None,
+                            "error": None,
+                        }
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        if request.url.path.endswith("/partitions"):
+            return httpx.Response(200, json={"items": [], "next_cursor": None})
+        return httpx.Response(200, json=_job_response("job-1", status="cancelled"))
+
+    with FeatureStoreClient(
+        "http://feature-store", transport=httpx.MockTransport(handler)
+    ) as client:
+        assert client.job_attempts("job-1").items[0].attempt_number == 1
+        assert client.job_partitions("job-1").items == []
+        client.cancel_job("job-1")
+        client.cancel_job("job-1", reason="maintenance")
+    assert calls[-2] == ("/v1/jobs/job-1:cancel", b"")
+    assert json.loads(calls[-1][1]) == {"reason": "maintenance"}
 
 
 def test_sdk_incremental_materialization_contract() -> None:

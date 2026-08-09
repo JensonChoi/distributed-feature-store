@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import time
 import traceback
@@ -8,6 +10,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
+from urllib.parse import quote
 
 import duckdb
 import pyarrow as pa
@@ -17,11 +20,18 @@ from pydantic import ValidationError
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from feature_store.artifacts import ArtifactStorage
 from feature_store.config import Settings, get_settings
-from feature_store.db import JobRecord, MaterializationState, StreamEventRecord
+from feature_store.db import (
+    JobAttemptRecord,
+    JobFeatureViewRecord,
+    JobPartitionRunRecord,
+    JobRecord,
+    MaterializationState,
+    StreamEventRecord,
+)
 from feature_store.models import (
     DataQualitySummary,
     Feature,
@@ -59,38 +69,147 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def serialize_job(job: JobRecord) -> dict[str, Any]:
+def _cursor(timestamp: datetime, record_id: str) -> str:
+    raw = json.dumps([_as_utc(timestamp).isoformat(), record_id], separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def _decode_cursor(value: str) -> tuple[datetime, str]:
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        timestamp, record_id = json.loads(raw)
+        parsed = datetime.fromisoformat(timestamp)
+        if parsed.tzinfo is None or not isinstance(record_id, str) or not record_id:
+            raise ValueError
+        return _as_utc(parsed), record_id
+    except (binascii.Error, json.JSONDecodeError, TypeError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("malformed cursor") from exc
+
+
+def _job_feature_views(job: JobRecord) -> list[str]:
+    session = object_session(job)
+    if session is None:
+        return []
+    return list(
+        session.scalars(
+            select(JobFeatureViewRecord.feature_view)
+            .where(JobFeatureViewRecord.job_id == job.id)
+            .order_by(JobFeatureViewRecord.feature_view)
+        )
+    )
+
+
+def _render_job_link(template: str | None, job: JobRecord, feature_views: list[str]) -> str | None:
+    if template is None:
+        return None
+    values = {
+        "job_id": job.id,
+        "kind": str(job.kind),
+        "status": str(job.status),
+        "feature_view": ",".join(feature_views),
+        "schedule_id": job.schedule_id or "",
+    }
+    return template.format(**{key: quote(value, safe="") for key, value in values.items()})
+
+
+def serialize_job(job: JobRecord, settings: Settings | None = None) -> dict[str, Any]:
+    settings = settings or get_settings()
+    feature_views = _job_feature_views(job)
     result = None
     if job.result_metadata:
         result = dict(job.result_metadata)
         if job.kind == JobKind.HISTORICAL_QUERY and job.artifact_expires_at:
             result.update(
                 download_url=f"/v1/jobs/{job.id}/result",
-                expires_at=job.artifact_expires_at,
+                expires_at=_as_utc(job.artifact_expires_at),
                 cleaned_up=job.artifacts_cleaned_at is not None,
             )
+    total_units = max(0, job.total_units)
+    percentage = 100.0 if total_units == 0 else min(100.0, job.completed_units * 100 / total_units)
+    downloadable = (
+        f"/v1/jobs/{job.id}/result"
+        if job.kind == JobKind.HISTORICAL_QUERY
+        and job.status == JobStatus.SUCCEEDED
+        and job.result_uri
+        and job.artifacts_cleaned_at is None
+        else None
+    )
     return {
         "id": job.id,
         "kind": job.kind,
         "status": job.status,
+        "feature_views": feature_views,
         "payload": job.payload,
         "checkpoints": job.checkpoints,
         "error": job.error,
         "failure_kind": job.failure_kind,
         "attempt_count": job.attempt_count,
         "max_attempts": job.max_attempts,
-        "next_attempt_at": job.next_attempt_at,
+        "execution_number": job.execution_number,
+        "next_attempt_at": _as_utc(job.next_attempt_at) if job.next_attempt_at else None,
         "worker_id": job.worker_id,
-        "lease_expires_at": job.lease_expires_at,
-        "last_heartbeat_at": job.last_heartbeat_at,
-        "created_at": job.created_at,
-        "started_at": job.started_at,
-        "finished_at": job.finished_at,
+        "lease_expires_at": _as_utc(job.lease_expires_at) if job.lease_expires_at else None,
+        "last_heartbeat_at": _as_utc(job.last_heartbeat_at) if job.last_heartbeat_at else None,
+        "created_at": _as_utc(job.created_at),
+        "started_at": _as_utc(job.started_at) if job.started_at else None,
+        "finished_at": _as_utc(job.finished_at) if job.finished_at else None,
         "schedule_id": job.schedule_id,
         "scheduled_for": _as_utc(job.scheduled_for) if job.scheduled_for else None,
-        "artifact_expires_at": job.artifact_expires_at,
-        "artifacts_cleaned_at": job.artifacts_cleaned_at,
+        "artifact_expires_at": _as_utc(job.artifact_expires_at)
+        if job.artifact_expires_at
+        else None,
+        "artifacts_cleaned_at": _as_utc(job.artifacts_cleaned_at)
+        if job.artifacts_cleaned_at
+        else None,
+        "progress": {
+            "phase": job.progress_phase,
+            "completed_units": job.completed_units,
+            "total_units": total_units,
+            "percentage": percentage,
+            "current_partition": job.current_partition,
+            "updated_at": _as_utc(job.progress_updated_at),
+        },
+        "cancellation_reason": job.cancellation_reason,
+        "cancelled_at": _as_utc(job.cancelled_at) if job.cancelled_at else None,
+        "links": {
+            "self": f"/v1/jobs/{job.id}",
+            "attempts": f"/v1/jobs/{job.id}/attempts",
+            "partitions": f"/v1/jobs/{job.id}/partitions",
+            "result": downloadable,
+            "logs": _render_job_link(settings.job_logs_url_template, job, feature_views),
+            "metrics": _render_job_link(settings.job_metrics_url_template, job, feature_views),
+        },
         "result": result,
+    }
+
+
+def serialize_attempt(attempt: JobAttemptRecord) -> dict[str, Any]:
+    return {
+        "id": attempt.id,
+        "job_id": attempt.job_id,
+        "execution_number": attempt.execution_number,
+        "attempt_number": attempt.attempt_number,
+        "outcome": attempt.outcome,
+        "worker_id": attempt.worker_id,
+        "started_at": _as_utc(attempt.started_at),
+        "finished_at": _as_utc(attempt.finished_at) if attempt.finished_at else None,
+        "failure_kind": attempt.failure_kind,
+        "error": attempt.error,
+    }
+
+
+def serialize_partition(partition: JobPartitionRunRecord) -> dict[str, Any]:
+    return {
+        "id": partition.id,
+        "job_id": partition.job_id,
+        "attempt_id": partition.attempt_id,
+        "partition_start": _as_utc(partition.partition_start),
+        "partition_end": _as_utc(partition.partition_end),
+        "status": partition.status,
+        "started_at": _as_utc(partition.started_at),
+        "finished_at": _as_utc(partition.finished_at) if partition.finished_at else None,
+        "row_count": partition.row_count,
+        "error": partition.error,
     }
 
 
@@ -101,14 +220,19 @@ class JobService:
 
     def create(self, kind: JobKind, request: JobRequest) -> JobRecord:
         payload = request.model_dump(mode="json")
+        now = datetime.now(UTC)
         job = JobRecord(
             kind=kind,
             status=JobStatus.PENDING,
             payload=payload,
             checkpoints=[],
             max_attempts=self.settings.job_max_attempts,
+            total_units=self._total_units(kind, payload),
+            progress_updated_at=now,
         )
         self.session.add(job)
+        self.session.flush()
+        self._associate_feature_views(job.id, [request.feature_view])
         self.session.commit()
         self.session.refresh(job)
         return job
@@ -122,8 +246,11 @@ class JobService:
             payload={"feature_view": feature_view, "staging_uri": staging_uri},
             checkpoints=[],
             max_attempts=self.settings.job_max_attempts,
+            progress_updated_at=datetime.now(UTC),
         )
         self.session.add(job)
+        self.session.flush()
+        self._associate_feature_views(job.id, [feature_view])
         if commit:
             self.session.commit()
             self.session.refresh(job)
@@ -154,9 +281,14 @@ class JobService:
             artifact_uri=artifact_uri,
             checkpoints=[],
             max_attempts=self.settings.job_max_attempts,
+            progress_updated_at=datetime.now(UTC),
         )
         try:
             self.session.add(job)
+            self.session.flush()
+            self._associate_feature_views(
+                job.id, sorted({feature.rsplit(":", 1)[0] for feature in resolved_features})
+            )
             self.session.commit()
             self.session.refresh(job)
         except Exception:
@@ -222,8 +354,11 @@ class JobService:
                 max_attempts=self.settings.job_max_attempts,
                 schedule_id=schedule_id,
                 scheduled_for=scheduled_for,
+                progress_updated_at=submitted_at,
             )
             self.session.add(job)
+            self.session.flush()
+            self._associate_feature_views(job.id, [request.feature_view])
             state.active_job_id = job.id
             state.updated_at = submitted_at
             if commit:
@@ -246,11 +381,101 @@ class JobService:
             raise KeyError(f"unknown job: {job_id}")
         return job
 
-    def list(self, limit: int = 100) -> list[JobRecord]:
-        statement = select(JobRecord).order_by(JobRecord.created_at.desc()).limit(limit)
-        return list(self.session.scalars(statement))
+    def list_jobs(
+        self,
+        *,
+        statuses: list[JobStatus] | None = None,
+        kinds: list[JobKind] | None = None,
+        feature_view: str | None = None,
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> tuple[list[JobRecord], str | None]:
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        statement = select(JobRecord)
+        if statuses:
+            statement = statement.where(JobRecord.status.in_(statuses))
+        if kinds:
+            statement = statement.where(JobRecord.kind.in_(kinds))
+        if feature_view:
+            statement = statement.join(JobFeatureViewRecord).where(
+                JobFeatureViewRecord.feature_view == feature_view
+            )
+        if created_after:
+            statement = statement.where(JobRecord.created_at >= _as_utc(created_after))
+        if created_before:
+            statement = statement.where(JobRecord.created_at < _as_utc(created_before))
+        if cursor:
+            cursor_time, cursor_id = _decode_cursor(cursor)
+            statement = statement.where(
+                or_(
+                    JobRecord.created_at < cursor_time,
+                    and_(JobRecord.created_at == cursor_time, JobRecord.id < cursor_id),
+                )
+            )
+        records = list(
+            self.session.scalars(
+                statement.order_by(JobRecord.created_at.desc(), JobRecord.id.desc()).limit(
+                    limit + 1
+                )
+            )
+        )
+        next_cursor = None
+        if len(records) > limit:
+            records = records[:limit]
+            last = records[-1]
+            next_cursor = _cursor(last.created_at, last.id)
+        return records, next_cursor
 
-    def cancel(self, job_id: str) -> JobRecord:
+    def attempts(
+        self, job_id: str, *, cursor: str | None = None, limit: int = 50
+    ) -> tuple[list[JobAttemptRecord], str | None]:
+        self.get(job_id)
+        return self._history_page(
+            JobAttemptRecord, job_id, JobAttemptRecord.started_at, cursor=cursor, limit=limit
+        )
+
+    def partitions(
+        self, job_id: str, *, cursor: str | None = None, limit: int = 50
+    ) -> tuple[list[JobPartitionRunRecord], str | None]:
+        self.get(job_id)
+        return self._history_page(
+            JobPartitionRunRecord,
+            job_id,
+            JobPartitionRunRecord.partition_start,
+            cursor=cursor,
+            limit=limit,
+        )
+
+    def _history_page(
+        self, model: Any, job_id: str, timestamp_column: Any, *, cursor: str | None, limit: int
+    ) -> tuple[list[Any], str | None]:
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        statement = select(model).where(model.job_id == job_id)
+        if cursor:
+            cursor_time, cursor_id = _decode_cursor(cursor)
+            statement = statement.where(
+                or_(
+                    timestamp_column < cursor_time,
+                    and_(timestamp_column == cursor_time, model.id < cursor_id),
+                )
+            )
+        records = list(
+            self.session.scalars(
+                statement.order_by(timestamp_column.desc(), model.id.desc()).limit(limit + 1)
+            )
+        )
+        next_cursor = None
+        if len(records) > limit:
+            records = records[:limit]
+            last = records[-1]
+            next_cursor = _cursor(getattr(last, timestamp_column.key), last.id)
+        return records, next_cursor
+
+    def cancel(self, job_id: str, reason: str | None = None) -> JobRecord:
         job = self.get(job_id)
         if job.status not in (JobStatus.PENDING, JobStatus.RETRYING, JobStatus.RUNNING):
             raise ValueError("only pending, retrying, or running jobs can be cancelled")
@@ -279,6 +504,11 @@ class JobService:
                     lease_token=None,
                     lease_expires_at=None,
                     last_heartbeat_at=None,
+                    cancellation_reason=reason,
+                    cancelled_at=now,
+                    progress_phase="cancelled",
+                    current_partition=None,
+                    progress_updated_at=now,
                 )
             ),
         )
@@ -286,6 +516,8 @@ class JobService:
             self.session.rollback()
             self.session.refresh(job)
             raise ValueError("only pending, retrying, or running jobs can be cancelled")
+        if job.status == JobStatus.RUNNING and job.lease_token:
+            self._close_active_history(job.id, job.lease_token, "cancelled", now)
         self._release_incremental_reservation(job, now)
         self.session.commit()
         self.session.refresh(job)
@@ -357,6 +589,7 @@ class JobService:
                     error=None,
                     failure_kind=None,
                     attempt_count=0,
+                    execution_number=JobRecord.execution_number + 1,
                     max_attempts=self.settings.job_max_attempts,
                     next_attempt_at=None,
                     worker_id=None,
@@ -369,6 +602,9 @@ class JobService:
                     artifacts_cleaned_at=None,
                     result_uri=None,
                     result_metadata=None,
+                    progress_phase="queued",
+                    current_partition=None,
+                    progress_updated_at=now,
                 )
             ),
         )
@@ -383,6 +619,54 @@ class JobService:
     @staticmethod
     def _is_incremental(job: JobRecord) -> bool:
         return job.kind == JobKind.MATERIALIZE and job.payload.get("mode") == "incremental"
+
+    @staticmethod
+    def _total_units(kind: JobKind, payload: dict[str, Any]) -> int:
+        if kind != JobKind.BACKFILL:
+            return 1
+        start = datetime.fromisoformat(str(payload["start"])).astimezone(UTC)
+        end = datetime.fromisoformat(str(payload["end"])).astimezone(UTC)
+        units = 0
+        cursor = start
+        while cursor < end:
+            boundary = (cursor + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            cursor = min(end, boundary if boundary > cursor else cursor + timedelta(days=1))
+            units += 1
+        return units
+
+    def _associate_feature_views(self, job_id: str, feature_views: list[str]) -> None:
+        for feature_view in feature_views:
+            self.session.add(JobFeatureViewRecord(job_id=job_id, feature_view=feature_view))
+
+    def _close_active_history(
+        self,
+        job_id: str,
+        lease_token: str,
+        outcome: str,
+        now: datetime,
+        error: str | None = None,
+        failure_kind: JobFailureKind | None = None,
+    ) -> None:
+        self.session.execute(
+            update(JobAttemptRecord)
+            .where(
+                JobAttemptRecord.job_id == job_id,
+                JobAttemptRecord.lease_token == lease_token,
+                JobAttemptRecord.outcome == "running",
+            )
+            .values(outcome=outcome, finished_at=now, error=error, failure_kind=failure_kind)
+        )
+        self.session.execute(
+            update(JobPartitionRunRecord)
+            .where(
+                JobPartitionRunRecord.job_id == job_id,
+                JobPartitionRunRecord.lease_token == lease_token,
+                JobPartitionRunRecord.status == "running",
+            )
+            .values(status=outcome, finished_at=now, error=error)
+        )
 
     def _release_incremental_reservation(self, job: JobRecord, now: datetime) -> None:
         if self._is_incremental(job):
@@ -453,6 +737,14 @@ class JobExecutor:
                 return None
 
             expired = candidate.status == JobStatus.RUNNING
+            if expired and candidate.lease_token:
+                JobService(self.session, self.settings)._close_active_history(
+                    candidate.id,
+                    candidate.lease_token,
+                    "lease_expired",
+                    claimed_at,
+                    "job lease expired",
+                )
             if candidate.attempt_count >= candidate.max_attempts:
                 result = cast(
                     CursorResult[Any],
@@ -489,6 +781,9 @@ class JobExecutor:
                             lease_token=None,
                             lease_expires_at=None,
                             last_heartbeat_at=None,
+                            progress_phase="exhausted",
+                            current_partition=None,
+                            progress_updated_at=claimed_at,
                         )
                     ),
                 )
@@ -526,13 +821,27 @@ class JobExecutor:
                         failure_kind=(
                             JobFailureKind.LEASE_EXPIRED if expired else candidate.failure_kind
                         ),
+                        progress_phase="running",
+                        progress_updated_at=claimed_at,
                     )
                 ),
             )
-            self.session.commit()
             if not result.rowcount:
+                self.session.rollback()
                 self.session.expire_all()
                 continue
+            self.session.add(
+                JobAttemptRecord(
+                    job_id=candidate.id,
+                    execution_number=candidate.execution_number,
+                    attempt_number=candidate.attempt_count + 1,
+                    outcome="running",
+                    worker_id=owner,
+                    lease_token=lease_token,
+                    started_at=claimed_at,
+                )
+            )
+            self.session.commit()
             job = self.session.get(JobRecord, candidate.id)
             if job is None:
                 return None
@@ -610,9 +919,7 @@ class JobExecutor:
             failure_result = (
                 exc.summary.model_dump(mode="json") if isinstance(exc, DataQualityError) else None
             )
-            self._finalize_failure(
-                job, lease_token, exc, error, result_metadata=failure_result
-            )
+            self._finalize_failure(job, lease_token, exc, error, result_metadata=failure_result)
             return
         finally:
             if attempt_result_uri:
@@ -644,7 +951,15 @@ class JobExecutor:
         if not self._owns(job.id, lease_token):
             raise LeaseLostError(f"job lease was lost: {job.id}")
 
-    def _commit_checkpoints(self, job: JobRecord, lease_token: str, checkpoints: list[str]) -> None:
+    def _commit_checkpoints(
+        self,
+        job: JobRecord,
+        lease_token: str,
+        checkpoints: list[str],
+        *,
+        partition_id: str | None = None,
+        row_count: int | None = None,
+    ) -> None:
         now = self.now()
         result = cast(
             CursorResult[Any],
@@ -657,14 +972,77 @@ class JobExecutor:
                     JobRecord.lease_token == lease_token,
                     JobRecord.lease_expires_at > now,
                 )
-                .values(checkpoints=checkpoints)
+                .values(
+                    checkpoints=checkpoints,
+                    completed_units=min(job.total_units, len(checkpoints)),
+                    current_partition=None,
+                    progress_updated_at=now,
+                )
             ),
         )
         if not result.rowcount:
             self.session.rollback()
             raise LeaseLostError(f"job lease was lost before checkpoint: {job.id}")
+        if partition_id is not None:
+            partition_result = cast(
+                CursorResult[Any],
+                self.session.execute(
+                    update(JobPartitionRunRecord)
+                    .where(
+                        JobPartitionRunRecord.id == partition_id,
+                        JobPartitionRunRecord.lease_token == lease_token,
+                        JobPartitionRunRecord.status == "running",
+                    )
+                    .values(status="succeeded", finished_at=now, row_count=row_count)
+                ),
+            )
+            if not partition_result.rowcount:
+                self.session.rollback()
+                raise LeaseLostError(f"job lease was lost before partition completion: {job.id}")
         self.session.commit()
         self.session.refresh(job)
+
+    def _start_partition(
+        self, job: JobRecord, lease_token: str, start: datetime, end: datetime
+    ) -> JobPartitionRunRecord:
+        now = self.now()
+        attempt_id = self.session.scalar(
+            select(JobAttemptRecord.id).where(
+                JobAttemptRecord.job_id == job.id,
+                JobAttemptRecord.lease_token == lease_token,
+                JobAttemptRecord.outcome == "running",
+            )
+        )
+        result = cast(
+            CursorResult[Any],
+            self.session.execute(
+                update(JobRecord)
+                .execution_options(synchronize_session=False)
+                .where(
+                    JobRecord.id == job.id,
+                    JobRecord.status == JobStatus.RUNNING,
+                    JobRecord.lease_token == lease_token,
+                    JobRecord.lease_expires_at > now,
+                )
+                .values(current_partition=start.isoformat(), progress_updated_at=now)
+            ),
+        )
+        if attempt_id is None or not result.rowcount:
+            self.session.rollback()
+            raise LeaseLostError(f"job lease was lost before partition start: {job.id}")
+        partition = JobPartitionRunRecord(
+            job_id=job.id,
+            attempt_id=attempt_id,
+            lease_token=lease_token,
+            partition_start=start,
+            partition_end=end,
+            status="running",
+            started_at=now,
+        )
+        self.session.add(partition)
+        self.session.commit()
+        self.session.refresh(partition)
+        return partition
 
     def _finalize_success(
         self,
@@ -698,6 +1076,10 @@ class JobExecutor:
                     last_heartbeat_at=None,
                     result_uri=result_uri,
                     result_metadata=result_metadata,
+                    progress_phase="completed",
+                    completed_units=JobRecord.total_units,
+                    current_partition=None,
+                    progress_updated_at=now,
                     artifact_expires_at=(
                         now + timedelta(seconds=self.settings.historical_result_ttl_seconds)
                         if job.kind == JobKind.HISTORICAL_QUERY
@@ -737,6 +1119,9 @@ class JobExecutor:
                 raise LeaseLostError(f"incremental materialization reservation was lost: {job.id}")
         if job.kind == JobKind.OFFLINE_APPEND:
             self._mark_stream_events_applied(job)
+        JobService(self.session, self.settings)._close_active_history(
+            job.id, lease_token, "succeeded", now
+        )
         self.session.commit()
         self.session.refresh(job)
 
@@ -798,6 +1183,9 @@ class JobExecutor:
                     last_heartbeat_at=None,
                     artifact_expires_at=artifact_expires_at,
                     result_metadata=result_metadata,
+                    progress_phase=str(status),
+                    current_partition=None,
+                    progress_updated_at=now,
                 )
             ),
         )
@@ -808,6 +1196,9 @@ class JobExecutor:
             return
         if status in (JobStatus.FAILED, JobStatus.EXHAUSTED):
             JobService(self.session, self.settings)._release_incremental_reservation(job, now)
+        JobService(self.session, self.settings)._close_active_history(
+            job.id, lease_token, "failed", now, error, failure_kind
+        )
         self.session.commit()
         self.session.refresh(job)
 
@@ -908,9 +1299,7 @@ class JobExecutor:
         return False
 
     @staticmethod
-    def _quality_summary(
-        checkpoints: list[str], policy: QualityPolicy
-    ) -> DataQualitySummary:
+    def _quality_summary(checkpoints: list[str], policy: QualityPolicy) -> DataQualitySummary:
         for checkpoint in reversed(checkpoints):
             if checkpoint.startswith("quality:"):
                 return DataQualitySummary.model_validate_json(checkpoint.removeprefix("quality:"))
@@ -935,9 +1324,7 @@ class JobExecutor:
         path: str,
     ) -> None:
         for constraint, count in validation.counts_by_constraint.items():
-            self.metrics.quality_violations.labels(
-                view_ref, path, policy, constraint
-            ).inc(count)
+            self.metrics.quality_violations.labels(view_ref, path, policy, constraint).inc(count)
 
     def _quarantine_batch(
         self,
@@ -987,6 +1374,7 @@ class JobExecutor:
             checkpoint = cursor.isoformat()
             if not self._has_backfill_checkpoint(job.checkpoints, checkpoint):
                 self._require_ownership(job, lease_token)
+                partition = self._start_partition(job, lease_token, cursor, chunk_end)
                 lookback = timedelta(seconds=view.ttl_seconds or 0)
                 source_table = self.offline.load_range(
                     normalize_uri(source.uri),
@@ -1003,9 +1391,7 @@ class JobExecutor:
                 output = output.filter(mask)
                 event_dates = pc.strftime(output["event_timestamp"], format="%Y-%m-%d")
                 output = output.append_column("event_date", event_dates)
-                validation = validate_quality_table(
-                    output, view.features, reference_time=chunk_end
-                )
+                validation = validate_quality_table(output, view.features, reference_time=chunk_end)
                 self._observe_quality(view.ref, policy, validation, path="batch")
                 invalid_indexes = validation.invalid_row_indexes
                 valid_indexes = validation.valid_row_indexes
@@ -1048,6 +1434,8 @@ class JobExecutor:
                     job,
                     lease_token,
                     [*job.checkpoints, self._backfill_checkpoint(checkpoint, summary)],
+                    partition_id=partition.id,
+                    row_count=output.num_rows,
                 )
             cursor = chunk_end
         return summary.model_dump(mode="json")

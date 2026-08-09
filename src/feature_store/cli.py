@@ -242,9 +242,27 @@ def materialize_incremental(
 
 
 @app.command()
-def jobs() -> None:
+def jobs(
+    status: Annotated[list[str] | None, typer.Option()] = None,
+    kind: Annotated[list[str] | None, typer.Option()] = None,
+    feature_view: Annotated[str | None, typer.Option()] = None,
+    created_after: Annotated[str | None, typer.Option()] = None,
+    created_before: Annotated[str | None, typer.Option()] = None,
+    cursor: Annotated[str | None, typer.Option()] = None,
+    limit: Annotated[int, typer.Option(min=1, max=200)] = 50,
+) -> None:
     with FeatureStoreClient() as client:
-        _print(client.jobs())
+        _print(
+            client.jobs(
+                status=status,
+                kind=kind,
+                feature_view=feature_view,
+                created_after=datetime.fromisoformat(created_after) if created_after else None,
+                created_before=datetime.fromisoformat(created_before) if created_before else None,
+                cursor=cursor,
+                limit=limit,
+            )
+        )
 
 
 @schedule_app.command("create")
@@ -359,6 +377,32 @@ def job_status(job_id: str) -> None:
 def job_retry(job_id: str) -> None:
     with FeatureStoreClient() as client:
         _print(client.retry_job(job_id))
+
+
+@app.command("job-cancel")
+def job_cancel(job_id: str, reason: Annotated[str | None, typer.Option()] = None) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.cancel_job(job_id, reason=reason))
+
+
+@app.command("job-attempts")
+def job_attempts(
+    job_id: str,
+    cursor: Annotated[str | None, typer.Option()] = None,
+    limit: Annotated[int, typer.Option(min=1, max=200)] = 50,
+) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.job_attempts(job_id, cursor=cursor, limit=limit))
+
+
+@app.command("job-partitions")
+def job_partitions(
+    job_id: str,
+    cursor: Annotated[str | None, typer.Option()] = None,
+    limit: Annotated[int, typer.Option(min=1, max=200)] = 50,
+) -> None:
+    with FeatureStoreClient() as client:
+        _print(client.job_partitions(job_id, cursor=cursor, limit=limit))
 
 
 @app.command("job-result")

@@ -55,9 +55,7 @@ class FeatureQuality(StrictModel):
     @field_validator("minimum", "maximum", mode="before")
     @classmethod
     def bounds_are_numeric(cls, value: Any) -> Any:
-        if value is not None and (
-            isinstance(value, bool) or not isinstance(value, (int, float))
-        ):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
             raise ValueError("quality bounds must be numeric")
         return value
 
@@ -308,6 +306,56 @@ class JobFailureKind(StrEnum):
     RETRYABLE = "retryable"
     TERMINAL = "terminal"
     LEASE_EXPIRED = "lease_expired"
+
+
+class JobProgress(StrictModel):
+    phase: str = "queued"
+    completed_units: int = Field(default=0, ge=0)
+    total_units: int = Field(default=1, ge=0)
+    percentage: float = Field(default=0.0, ge=0, le=100)
+    current_partition: str | None = None
+    updated_at: datetime | None = None
+
+
+class JobLinks(StrictModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    self_url: str = Field(alias="self")
+    attempts: str
+    partitions: str
+    result: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    logs: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    metrics: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class JobCancellationRequest(StrictModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class JobAttemptResponse(StrictModel):
+    id: str
+    job_id: str
+    execution_number: int
+    attempt_number: int
+    outcome: str
+    worker_id: str
+    started_at: datetime
+    finished_at: datetime | None
+    failure_kind: JobFailureKind | None
+    error: str | None
+
+
+class JobPartitionResponse(StrictModel):
+    id: str
+    job_id: str
+    attempt_id: str
+    partition_start: datetime
+    partition_end: datetime
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
+    row_count: int | None
+    error: str | None
 
 
 class JobRequest(StrictModel):
@@ -748,12 +796,14 @@ class JobResponse(StrictModel):
     id: str
     kind: JobKind
     status: JobStatus
+    feature_views: list[str] = []
     payload: dict[str, Any]
     checkpoints: list[str]
     error: str | None
     failure_kind: JobFailureKind | None
     attempt_count: int
     max_attempts: int
+    execution_number: int = 1
     next_attempt_at: datetime | None
     worker_id: str | None
     lease_expires_at: datetime | None
@@ -765,7 +815,26 @@ class JobResponse(StrictModel):
     scheduled_for: datetime | None = None
     artifact_expires_at: datetime | None = None
     artifacts_cleaned_at: datetime | None = None
+    progress: JobProgress = JobProgress()
+    cancellation_reason: str | None = None
+    cancelled_at: datetime | None = None
+    links: JobLinks | None = None
     result: HistoricalResult | MaterializationSummary | DataQualitySummary | None = None
+
+
+class JobPage(StrictModel):
+    items: list[JobResponse]
+    next_cursor: str | None
+
+
+class JobAttemptPage(StrictModel):
+    items: list[JobAttemptResponse]
+    next_cursor: str | None
+
+
+class JobPartitionPage(StrictModel):
+    items: list[JobPartitionResponse]
+    next_cursor: str | None
 
 
 JsonObject = dict[str, Any]
