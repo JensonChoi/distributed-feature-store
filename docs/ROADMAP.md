@@ -122,13 +122,15 @@ lease-fenced attempt history records every worker claim and daily partition hist
 backfill chunks. REST, typed SDK, and CLI operations expose both histories and optional
 cancellation reasons without adding high-cardinality metrics.
 
-## Next: developer and operator experience
-
 ### Feature discovery UI
 
-Build a small read-only web interface for browsing entities, sources, feature views, versions,
-feature services, lineage, freshness, and recent jobs. Mutation can remain API- and CLI-first
-until authentication and audit behavior are defined.
+A small read-only workspace now browses entities, batch and stream sources, all pinned feature-view
+versions, features, and feature services. Search covers specifications and lifecycle metadata;
+object details expose ownership, tags, provenance, and immutable definitions. Derived lineage,
+materialization freshness, and recent structured job progress share one typed discovery snapshot.
+The interface ships with the API process while mutation remains API-, SDK-, and CLI-first.
+
+## Next: developer and operator experience
 
 ### Generated typed clients
 

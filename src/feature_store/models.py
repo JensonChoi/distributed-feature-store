@@ -837,5 +837,56 @@ class JobPartitionPage(StrictModel):
     next_cursor: str | None
 
 
+class DiscoverySummary(StrictModel):
+    entities: int
+    sources: int
+    feature_views: int
+    feature_versions: int
+    features: int
+    feature_services: int
+    active_jobs: int
+    deprecated_objects: int
+
+
+class DiscoveryObject(StrictModel):
+    ref: str
+    kind: RegistryObjectKind
+    name: str
+    version: str | None
+    description: str
+    status: RegistryLifecycleStatus
+    owners: list[str]
+    tags: dict[str, str]
+    documentation_links: list[str]
+    created_at: datetime
+    updated_at: datetime | None
+    spec: dict[str, Any]
+
+
+class DiscoveryLineageEdge(StrictModel):
+    source: str
+    target: str
+    relationship: str
+
+
+class DiscoveryFreshness(StrictModel):
+    feature_view: str
+    watermark: datetime | None
+    source_freshness_at: datetime | None
+    watermark_age_seconds: float | None
+    source_age_seconds: float | None
+    active_job_id: str | None
+    last_successful_job_id: str | None
+
+
+class DiscoveryResponse(StrictModel):
+    generated_at: datetime
+    summary: DiscoverySummary
+    objects: list[DiscoveryObject]
+    lineage: list[DiscoveryLineageEdge]
+    freshness: list[DiscoveryFreshness]
+    recent_jobs: list[JobResponse]
+
+
 JsonObject = dict[str, Any]
 FeatureSelector = Literal["features", "feature_service"]

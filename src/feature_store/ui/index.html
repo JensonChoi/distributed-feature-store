@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0c1110" />
+    <title>Atlas — Feature Discovery</title>
+    <meta name="description" content="Explore feature definitions, lineage, freshness, and jobs." />
+    <link rel="stylesheet" href="/ui/assets/styles.css" />
+    <script src="/ui/assets/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/ui" aria-label="Atlas feature discovery home">
+        <span class="brand-mark" aria-hidden="true">A</span><span>ATLAS</span>
+      </a>
+      <nav class="topnav" aria-label="Page sections">
+        <a href="#catalog">Catalog</a><a href="#lineage">Lineage</a>
+        <a href="#freshness">Freshness</a><a href="#jobs">Jobs</a>
+      </nav>
+      <div class="system-state"><span class="state-dot"></span>READ ONLY</div>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">FEATURE CONTROL PLANE / DISCOVERY</p>
+          <h1 id="page-title">Know what your models<br /><em>actually depend on.</em></h1>
+          <p class="lede">Browse versioned features, trace upstream sources, inspect freshness,
+            and follow operational work from one calm surface.</p>
+        </div>
+        <div class="search-shell">
+          <label for="global-search">Search the catalog</label>
+          <div class="search-input"><span aria-hidden="true">⌕</span>
+            <input id="global-search" type="search" placeholder="Feature, owner, tag, source…" autocomplete="off" />
+            <kbd>/</kbd>
+          </div>
+          <p id="generated-at">Connecting to the feature store…</p>
+        </div>
+      </section>
+
+      <section class="summary-grid" id="summary" aria-label="Catalog summary">
+        <div class="skeleton-card"></div><div class="skeleton-card"></div>
+        <div class="skeleton-card"></div><div class="skeleton-card"></div>
+      </section>
+
+      <section class="panel" id="catalog" aria-labelledby="catalog-title">
+        <div class="section-heading">
+          <div><p class="section-index">01 / CATALOG</p><h2 id="catalog-title">Registered objects</h2></div>
+          <div class="filter-group" role="group" aria-label="Filter catalog by object type">
+            <button class="filter active" data-kind="all">All</button>
+            <button class="filter" data-kind="entity">Entities</button>
+            <button class="filter" data-kind="source">Sources</button>
+            <button class="filter" data-kind="feature_view">Views</button>
+            <button class="filter" data-kind="feature_service">Services</button>
+          </div>
+        </div>
+        <div class="catalog-meta"><span id="catalog-count">Loading…</span><span>Click any object for details</span></div>
+        <div class="catalog-grid" id="catalog-grid" aria-live="polite"></div>
+        <div class="empty-state" id="catalog-empty" hidden>No catalog objects match this view.</div>
+      </section>
+
+      <section class="split-section" id="lineage" aria-labelledby="lineage-title">
+        <div class="section-heading vertical">
+          <p class="section-index">02 / LINEAGE</p><h2 id="lineage-title">From raw signal<br />to serving contract.</h2>
+          <p>Every connection is derived from immutable registry definitions.</p>
+        </div>
+        <div class="lineage-board" id="lineage-board"></div>
+      </section>
+
+      <section class="panel" id="freshness" aria-labelledby="freshness-title">
+        <div class="section-heading">
+          <div><p class="section-index">03 / FRESHNESS</p><h2 id="freshness-title">Materialization posture</h2></div>
+          <p class="section-note">UTC · latest persisted state</p>
+        </div>
+        <div class="freshness-grid" id="freshness-grid"></div>
+      </section>
+
+      <section class="panel jobs-panel" id="jobs" aria-labelledby="jobs-title">
+        <div class="section-heading">
+          <div><p class="section-index">04 / OPERATIONS</p><h2 id="jobs-title">Recent jobs</h2></div>
+          <a class="api-link" href="/docs#/default/list_jobs_v1_jobs_get">Open API docs ↗</a>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Job</th><th>Kind</th><th>Status</th><th>Progress</th><th>Created</th></tr></thead>
+          <tbody id="jobs-body"></tbody>
+        </table></div>
+      </section>
+    </main>
+
+    <dialog id="detail-dialog" aria-labelledby="detail-title">
+      <div class="dialog-head"><div><p class="section-index" id="detail-kind"></p><h2 id="detail-title"></h2></div>
+        <button class="close-button" id="detail-close" aria-label="Close details">×</button></div>
+      <div id="detail-content"></div>
+    </dialog>
+    <div class="fatal-error" id="fatal-error" hidden><strong>Discovery data is unavailable.</strong><span>Refresh once the API is ready.</span></div>
+  </body>
+</html>

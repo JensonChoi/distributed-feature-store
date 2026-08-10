@@ -73,6 +73,12 @@ different content under an existing identity causes a conflict, while reapplying
 content is idempotent. Feature services provide pinned contracts composed of exact feature
 references such as `account_transaction_features@1.0.0:txn_count_1h`.
 
+The API also serves a dependency-free read-only discovery UI at `/ui`. Its typed `/v1/discovery`
+snapshot combines registry descriptors with lineage derived from immutable references,
+materialization freshness state, and a bounded recent-job page. Static HTML, CSS, and JavaScript
+ship inside the Python package and call only same-origin read endpoints. The UI has no mutation
+routes, credentials, or browser-side persistence.
+
 Workers poll Postgres and claim pending work, due retries, or expired leases with row locking
 and an atomic ownership update. Each attempt receives a private lease token and a 30-second
 lease; a separate database session renews the lease every 10 seconds while execution is
